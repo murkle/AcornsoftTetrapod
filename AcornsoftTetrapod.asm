@@ -50,8 +50,8 @@ ORG &0E00
 ;                SpriteBasePtrLo / SpriteBasePtrHi).
 ;   &1AC4-&1D89  Lookup tables, CollisionDispatchTable (45 entries),
 ;                EntityUpdateTable (9 entries), SoundBlock/Presets, VDU strings.
-;   &1D8A-&2FD2  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
-;   &2FD3-&2FFF  45 free bytes padding before MODE 1 screen RAM (enforced by FILL).
+;   &1D8A-&2FF6  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
+;   &2FF7-&2FFF  9 free bytes padding before MODE 1 screen RAM (enforced by FILL).
 ;   &3000-&32A8  One-shot startup payload (InitPage7Data copied to &0700,
 ;                InitPage6Data copied to &06B0, Mode 7 title VDU,
 ;                CopyInitTablesAndShowTitle, and InitSystemAndTitle).
@@ -94,7 +94,11 @@ ORG &0E00
 ;    Only updates l044b[target] if this lizard owned it, and hands ownership
 ;    to any other active lizard still chasing that target before falling back
 ;    to the player (1).
-; 9. Resident RAM headroom below MODE 1 screen RAM (&3000):
+; 9. Lizard boulder & edge deadlocks (c2b8a / c2bee -> LizardDeflect):
+;    Deflects Lizards 90 degrees sideways (instead of 0/180 deg) with a
+;    20-frame turn lock (&14) so they walk around immovable boulders, and
+;    splits colliding Lizards in opposite 90 deg directions (via C=0 vs C=1).
+; 10. Resident RAM headroom below MODE 1 screen RAM (&3000):
 ;    Moved one-shot startup routine InitSystemAndTitle (105 bytes) into the
 ;    disposable &3000+ startup area alongside CopyInitTablesAndShowTitle,
 ;    removed unreachable 5-byte dead stub (&2F66), omitted identity ShiftTable0
@@ -2011,16 +2015,7 @@ p1_s2b:
     LDA l0024                              ; &267A: A5 24
     AND #7                                 ; &267C: 29 07
     BNE c2638                              ; &267E: D0 B8
-    LDA l0024
-    BNE c2680_nohi
-    INC l0025
-c2680_nohi:
-    CLC
-    ADC #&78
-    STA l0024
-    LDA l0025
-    ADC #2
-    STA l0025
+    JSR StepNextCharRow
     BCC c2638                              ; ALWAYS branch
 c2692:
     LDX l0034                              ; &2692: A6 34
@@ -2942,8 +2937,7 @@ c2ba7:
     LDX l0496,Y                            ; &2BA7: BE 96 04
     BMI c2bcc                              ; &2BAA: 30 20
     LDA l001e                              ; &2BAC: A5 1E
-    CLC                                    ; &2BAE: 18
-    ADC #&10                               ; &2BAF: 69 10
+    EOR #&10                               ; OPT: (a + 16) mod 32 == a EOR 16 (-1 byte, -2c)
     PHA                                    ; &2BB1: 48
     SEC                                    ; &2BB2: 38
     SBC l047d,Y                            ; &2BB3: F9 7D 04
@@ -2956,9 +2950,13 @@ c2ba7:
     LDX l006c,Y                            ; &2BC0: B6 6C
     CPX #2                                 ; &2BC2: E0 02
     BNE c2be3                              ; &2BC4: D0 1D
-    AND #&18                               ; &2BC6: 29 18
-    ORA #4                                 ; &2BC8: 09 04
-    BPL c2be3                              ; &2BCA: 10 17  - ALWAYS branch
+    STA l0084                              ; FIX: deflect 90 deg on 0/180 deg bounce (C=0 for Y)
+    LDA l047d,Y
+    CLC
+    JSR LizardDeflect
+    STA l047d,Y
+    LDA #&14                               ; 20-frame lock so Lizard clears obstacle/partner
+    BNE c2be8                              ; ALWAYS branch
 
 ; &2BCC referenced 1 time by &2BAA
 c2bcc:
@@ -2978,6 +2976,7 @@ c2bdc:
 c2be3:
     STA l047d,Y                            ; &2BE3: 99 7D 04
     LDA #&0A                               ; &2BE6: A9 0A
+c2be8:
     STA l04af,Y                            ; &2BE8: 99 AF 04
 ; &2BEB referenced 1 time by &2BD0
 c2beb:
@@ -2996,17 +2995,48 @@ c2bee:
     SBC Table1BC4,Y                        ; &2BFA: F9 C4 1B
     AND #&1F                               ; &2BFD: 29 1F
     LDY l006c,X                            ; &2BFF: B4 6C
-    CPY #2                                 ; &2C01: C0 02
+    CPY #2                                 ; &2C01: C0 02 (leaves C=1 when equal)
     BNE c2c09                              ; &2C03: D0 04
-    AND #&18                               ; &2C05: 29 18
-    ORA #4                                 ; &2C07: 09 04
+    STA l0084                              ; FIX: deflect 90 deg on 0/180 deg bounce (C=1 for X)
+    LDA l047d,X
+    JSR LizardDeflect
+    STA l047d,X
+    LDA #&14                               ; 20-frame lock so Lizard clears obstacle/partner
+    BNE c2c0e                              ; ALWAYS branch
 ; &2C09 referenced 1 time by &2C03
 c2c09:
     STA l047d,X                            ; &2C09: 9D 7D 04
     LDA #&0A                               ; &2C0C: A9 0A
+c2c0e:
     STA l04af,X                            ; &2C0E: 9D AF 04
     LDY l0039                              ; &2C11: A4 39
     RTS                                    ; &2C13: 60
+
+; FIX: Shared Lizard bounce deflection (prevents boulder & 2-lizard edge deadlocks).
+; Input:  A = current Lizard angle, l0084 = raw bounced angle, C = 0 (Y) or 1 (X).
+; Output: A = deflected diagonal (always 90 deg from current if raw was 0/180 deg).
+;         When two Lizards collide, C=0 vs C=1 splits them in opposite 90 deg directions.
+LizardDeflect:
+    STA l0085                              ; save current diagonal
+    LDA l0084                              ; snap raw bounce to 4 diagonals (4, 12, 20, 28)
+    AND #&18
+    ORA #4
+    STA l0084
+    EOR l0085                              ; bit 3 == 0 iff 0 deg (same) or 180 deg (reverse)
+    AND #8
+    BNE LizardDeflect_ok                   ; already a 90 deg deflection -> keep it
+    LDA l0026                              ; PRNG + frame tick + C (C=0 for Y, C=1 for X):
+    ADC l0023                              ; bit 0 flips every frame & splits Y vs X opposite ways!
+    LSR A
+    LDA #8                                 ; +90 deg (&08)
+    BCC LizardDeflect_go
+    LDA #&18                               ; -90 deg (&18)
+LizardDeflect_go:
+    EOR l0084                              ; exact +-90 deg diagonal
+    RTS
+LizardDeflect_ok:
+    LDA l0084
+    RTS
 
 ; &2C14 referenced 2 times by &2F0B, &2F1F
 sub_c2c14:
@@ -3118,6 +3148,7 @@ c2cb5:
     AND #&FE                               ; &2CC1: 29 FE
     STA l0497                              ; &2CC3: 8D 97 04
     LDA l047e                              ; sync LastPlayerAngle (catches wall/Pod bounces)
+c2cc6_redraw:
     STA LastPlayerAngle
     RTS                                    ; &2CC6: 60
 c2cbe_nothrust:
@@ -3127,9 +3158,6 @@ c2cbe_nothrust:
     LDA l0002                              ; unchanged pos & angle -> skip erase+draw
     ORA #&80
     STA l0002
-    RTS
-c2cc6_redraw:
-    STA LastPlayerAngle
     RTS                                    ; &2CC6: 60
 
 UpdateEntityType5:
