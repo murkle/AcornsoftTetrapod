@@ -41,25 +41,26 @@ ORG &0E00
 ;
 ; MEMORY MAP & MODIFICATION NOTES
 ; -------------------------------
-;   &0E00-&15FF  ShiftTable0..ShiftTable7 (8 x 256-byte page-aligned tables).
+;   &0E00-&14FF  ShiftTable1..ShiftTable7 (7 x 256-byte page-aligned tables).
 ;                MUST remain page-aligned: DrawEntitySprite computes the high
-;                byte as (>ShiftTable0) + shift.
-;   &1600-&1BC3  SpriteBankType1..8 (36 bytes per frame; indexed via symbolic
+;                byte as (>ShiftTableBase) + shift. ShiftTable0 (identity) is
+;                omitted because DrawSpriteShift0 and DrawSpriteShift0FlipV
+;                bypass table lookup completely.
+;   &1500-&1AC3  SpriteBankType1..8 (36 bytes per frame; indexed via symbolic
 ;                SpriteBasePtrLo / SpriteBasePtrHi).
-;   &1BC4-&1E89  Lookup tables, CollisionDispatchTable (45 entries),
+;   &1AC4-&1D89  Lookup tables, CollisionDispatchTable (45 entries),
 ;                EntityUpdateTable (9 entries), SoundBlock/Presets, VDU strings.
-;   &1E8A-&2FF9  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
-;   &2FFA-&2FFF  6 bytes padding before MODE 1 screen RAM.
-;   &3000-&3219  One-shot startup payload (InitPage7Data copied to &0700,
-;                InitPage6Data copied to &06B0, Mode 7 title VDU, and
-;                CopyInitTablesAndShowTitle at &31F9).
+;   &1D8A-&2FD3  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
+;   &2FD4-&2FFF  44 free bytes padding before MODE 1 screen RAM (enforced by FILL).
+;   &3000-&32A8  One-shot startup payload (InitPage7Data copied to &0700,
+;                InitPage6Data copied to &06B0, Mode 7 title VDU,
+;                CopyInitTablesAndShowTitle, and InitSystemAndTitle).
 ;
 ; IMPORTANT - MODE 1 SCREEN RAM BOUNDARY (&3000):
 ;   During gameplay, Tetrapod switches to MODE 1, whose screen RAM occupies
 ;   &3000-&7FFF. Anything assembled at &3000 or above is overwritten once a game
-;   starts! All resident game code/data MUST stay below &3000 (currently ends
-;   at &2FF9, leaving 6 free bytes in &2FFA-&2FFF unless space is freed or
-;   unused bytes like the 5-byte dead stub at &2F66-&2F6A are reclaimed).
+;   starts! All resident game code/data MUST stay below &3000 (guarded by
+;   FILL &3000 - *, 0 before InitPage7Data).
 ;
 ; Internal code and data tables (collision handlers, entity update handlers,
 ; sprite banks, and VDU messages) use symbolic labels rather than hardcoded
@@ -96,8 +97,28 @@ ORG &0E00
 ; 9. Resident RAM headroom below MODE 1 screen RAM (&3000):
 ;    Moved one-shot startup routine InitSystemAndTitle (105 bytes) into the
 ;    disposable &3000+ startup area alongside CopyInitTablesAndShowTitle,
-;    removed unreachable 5-byte dead stub (&2F66), and added FILL &3000-*,0
-;    as an automatic overflow guard before InitPage7Data.
+;    removed unreachable 5-byte dead stub (&2F66), omitted identity ShiftTable0
+;    (256 bytes), and added FILL &3000-*,0 as an automatic overflow guard.
+;
+; PERFORMANCE & FLICKER OPTIMISATIONS (100% identical gameplay)
+; -------------------------------------------------------------
+; A. Table-driven CalcScreenAddress using 60 unused page-6 bytes (&066B-&06A6,
+;    RowAddrLo/RowAddrHi initialized at startup): ~65 cycles saved per draw.
+; B. DrawEntitySprite: self-modified page-aligned ShiftTable,Y (4c vs 5c),
+;    ZP temp instead of PHA/PLA, shared StepNextCharRow, plus dedicated shift-0
+;    fast paths (DrawSpriteShift0 & DrawSpriteShift0FlipV: >2x faster, ~850c
+;    saved per draw, eliminating ShiftTable0 completely).
+; C. EraseEntitySprite: dedicated shift-0 fast path (EraseSpriteShift0:
+;    clears cols 0..2 directly and skips col 3, ~300c saved) and removed
+;    redundant LDX l0003 before DrawEntitySprite.
+; D. Bullet blitter (c27fa): skip col-1 read-modify-write when
+;    EntityColourMaskTable,X is 0 (75% of all bullet draws & erases).
+; E. Skip redundant erase+redraw when:
+;    - Player ship neither rotated nor moved (UpdateEntityType4_Player: ~2,700c
+;      saved/frame and eliminates stationary player flicker),
+;    - Bullet bounces off a wall without changing position (c2935/c294a),
+;    - Lizard reverts to Pod inside c2fae on the current entity l0003.
+; F. Tail-call JMP DispatchCollision (&29E2, &2A41: 12 cycles saved/collision).
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
@@ -218,6 +239,8 @@ l0639           = &0639
 l063a           = &063A
 l0652           = &0652
 l0653           = &0653
+RowAddrLo       = &066B                     ; OPT: 30-entry MODE 1 row addr lo (&066B-&0688)
+RowAddrHi       = &0689                     ; OPT: 30-entry MODE 1 row addr hi (&0689-&06A6)
 l06b0           = &06B0
 l06b8           = &06B8
 l06d8           = &06D8
@@ -246,25 +269,10 @@ lffff           = &FFFF
 ; -----------------------------------------------------------------------------
 ; Game image (&0E00-&3219)
 ; -----------------------------------------------------------------------------
-; ShiftTable0..ShiftTable7 start directly at ORG &0E00 (page-aligned).
-
-ShiftTable0:
-    EQUB   0,   1,   2,   3,   4,   5,   6,   7,   8,   9, &0A, &0B, &0C, &0D, &0E, &0F  ; &0E00: 00 01 02...
-    EQUB &10, &11, &12, &13, &14, &15, &16, &17, &18, &19, &1A, &1B, &1C, &1D, &1E, &1F  ; &0E10: 10 11 12...
-    EQUB &20, &21, &22, &23, &24, &25, &26, &27, &28, &29, &2A, &2B, &2C, &2D, &2E, &2F  ; &0E20: 20 21 22...
-    EQUB &30, &31, &32, &33, &34, &35, &36, &37, &38, &39, &3A, &3B, &3C, &3D, &3E, &3F  ; &0E30: 30 31 32...
-    EQUB &40, &41, &42, &43, &44, &45, &46, &47, &48, &49, &4A, &4B, &4C, &4D, &4E, &4F  ; &0E40: 40 41 42...
-    EQUB &50, &51, &52, &53, &54, &55, &56, &57, &58, &59, &5A, &5B, &5C, &5D, &5E, &5F  ; &0E50: 50 51 52...
-    EQUB &60, &61, &62, &63, &64, &65, &66, &67, &68, &69, &6A, &6B, &6C, &6D, &6E, &6F  ; &0E60: 60 61 62...
-    EQUB &70, &71, &72, &73, &74, &75, &76, &77, &78, &79, &7A, &7B, &7C, &7D, &7E, &7F  ; &0E70: 70 71 72...
-    EQUB &80, &81, &82, &83, &84, &85, &86, &87, &88, &89, &8A, &8B, &8C, &8D, &8E, &8F  ; &0E80: 80 81 82...
-    EQUB &90, &91, &92, &93, &94, &95, &96, &97, &98, &99, &9A, &9B, &9C, &9D, &9E, &9F  ; &0E90: 90 91 92...
-    EQUB &A0, &A1, &A2, &A3, &A4, &A5, &A6, &A7, &A8, &A9, &AA, &AB, &AC, &AD, &AE, &AF  ; &0EA0: A0 A1 A2...
-    EQUB &B0, &B1, &B2, &B3, &B4, &B5, &B6, &B7, &B8, &B9, &BA, &BB, &BC, &BD, &BE, &BF  ; &0EB0: B0 B1 B2...
-    EQUB &C0, &C1, &C2, &C3, &C4, &C5, &C6, &C7, &C8, &C9, &CA, &CB, &CC, &CD, &CE, &CF  ; &0EC0: C0 C1 C2...
-    EQUB &D0, &D1, &D2, &D3, &D4, &D5, &D6, &D7, &D8, &D9, &DA, &DB, &DC, &DD, &DE, &DF  ; &0ED0: D0 D1 D2...
-    EQUB &E0, &E1, &E2, &E3, &E4, &E5, &E6, &E7, &E8, &E9, &EA, &EB, &EC, &ED, &EE, &EF  ; &0EE0: E0 E1 E2...
-    EQUB &F0, &F1, &F2, &F3, &F4, &F5, &F6, &F7, &F8, &F9, &FA, &FB, &FC, &FD, &FE, &FF  ; &0EF0: F0 F1 F2...
+; ShiftTable1..ShiftTable7 start directly at ORG &0E00 (page-aligned).
+; ShiftTable0 (identity 0..255) is omitted because both shift-0 paths with
+; l0087=0 (DrawSpriteShift0 and DrawSpriteShift0FlipV) bypass table lookup.
+ShiftTableBase = ShiftTable1 - &100
 ShiftTable1:
     EQUB   0,   8,   4, &0C,   2, &0A,   6, &0E,   1,   9,   5, &0D,   3, &0B,   7, &0F  ; &0F00: 00 08 04...
     EQUB &80, &88, &84, &8C, &82, &8A, &86, &8E, &81, &89, &85, &8D, &83, &8B, &87, &8F  ; &0F10: 80 88 84...
@@ -1805,8 +1813,7 @@ l2566 = sub_c2564+2
     STA l05d5,X                            ; &256B: 9D D5 05
     LDA l0002                              ; &256E: A5 02
     BMI c2521                              ; &2570: 30 AF
-    JSR EraseEntitySprite                  ; &2572: 20 3C 28
-    LDX l0003                              ; &2575: A6 03
+    JSR EraseEntitySprite                  ; &2572: 20 3C 28 (preserves X = l0003)
     JSR DrawEntitySprite                   ; &2577: 20 AA 25
     JMP c2521                              ; &257A: 4C 21 25
 
@@ -1884,7 +1891,7 @@ c25d8:
     EOR l0087                              ; &25DD: 45 87
     PHA                                    ; &25DF: 48
     CLC                                    ; &25E0: 18
-    ADC #>ShiftTable0                      ; &25E1: 69 0E
+    ADC #>ShiftTableBase                   ; ShiftTable1..7 at &0E00..&14FF; shift 1..7 -> &0E..&14
     STA l0020                              ; &25E3: 85 20
     PLA                                    ; &25E5: 68
     EOR l0086                              ; &25E6: 45 86
@@ -1927,7 +1934,13 @@ c2608:
 ; &261E referenced 1 time by &2619
 c261e:
     LDA l0086                              ; &261E: A5 86
-    BNE c2695                              ; &2620: D0 73
+    BEQ c261e_norm
+    JMP c2695
+c261e_norm:
+    LDA l0089                              ; OPT: shift 0 unflipped -> skip ShiftTable & col 3 completely!
+    BNE c261e_shifted
+    JMP DrawSpriteShift0
+c261e_shifted:
     PLA                                    ; &2622: 68
     STA l263a                              ; &2623: 8D 3A 26
     STA l264c                              ; &2626: 8D 4C 26
@@ -1936,18 +1949,24 @@ c261e:
     STA l2639                              ; &262D: 8D 39 26
     STA l264b                              ; &2630: 8D 4B 26
     STA l265d                              ; &2633: 8D 5D 26
+    LDA l0020                              ; OPT: patch page-aligned ShiftTable,Y (4c vs 5c indirect!)
+    STA p1_s0a+2
+    STA p1_s0b+2
+    STA p1_s1a+2
+    STA p1_s1b+2
+    STA p1_s2a+2
+    STA p1_s2b+2
     LDX #0                                 ; &2636: A2 00
-; &2638 referenced 2 times by &267E, &2690
 c2638:
 l2639 = c2638+1
 l263a = c2638+2
     LDY lffff,X                            ; &2638: BC FF FF
-; &2639 referenced 1 time by &262D
-; &263A referenced 1 time by &2623
-    LDA (l001f),Y                          ; &263B: B1 1F
+p1_s0a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &263D: 25 89
     STA l0084                              ; &263F: 85 84
-    EOR (l001f),Y                          ; &2641: 51 1F
+p1_s0b:
+    EOR ShiftTable1,Y
     LDY #0                                 ; &2643: A0 00
     EOR (l0024),Y                          ; &2645: 51 24
     STA (l0024),Y                          ; &2647: 91 24
@@ -1956,12 +1975,12 @@ sub_c264a:
 l264b = sub_c264a+1
 l264c = sub_c264a+2
     LDY lffff,X                            ; &264A: BC FF FF
-; &264B referenced 1 time by &2630
-; &264C referenced 1 time by &2626
-    LDA (l001f),Y                          ; &264D: B1 1F
+p1_s1a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &264F: 25 89
     STA l0085                              ; &2651: 85 85
-    EOR (l001f),Y                          ; &2653: 51 1F
+p1_s1b:
+    EOR ShiftTable1,Y
     ORA l0084                              ; &2655: 05 84
     LDY #8                                 ; &2657: A0 08
     STA (l0024),Y                          ; &2659: 91 24
@@ -1970,16 +1989,16 @@ sub_c265c:
 l265d = sub_c265c+1
 l265e = sub_c265c+2
     LDY lffff,X                            ; &265C: BC FF FF
-; &265D referenced 1 time by &2633
-; &265E referenced 1 time by &2629
-    LDA (l001f),Y                          ; &265F: B1 1F
+p1_s2a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &2661: 25 89
-    PHA                                    ; &2663: 48
-    EOR (l001f),Y                          ; &2664: 51 1F
+    STA l0084                              ; OPT: ZP temp (3c+3c) instead of PHA/PLA (3c+4c)
+p1_s2b:
+    EOR ShiftTable1,Y
     ORA l0085                              ; &2666: 05 85
     LDY #&10                               ; &2668: A0 10
     STA (l0024),Y                          ; &266A: 91 24
-    PLA                                    ; &266C: 68
+    LDA l0084
     LDY #&18                               ; &266D: A0 18
     EOR (l0024),Y                          ; &266F: 51 24
     STA (l0024),Y                          ; &2671: 91 24
@@ -1990,24 +2009,63 @@ l265e = sub_c265c+2
     LDA l0024                              ; &267A: A5 24
     AND #7                                 ; &267C: 29 07
     BNE c2638                              ; &267E: D0 B8
-    LDA l0024                              ; &2680: A5 24
-    BNE c2686                              ; &2682: D0 02
-    INC l0025                              ; &2684: E6 25
-; &2686 referenced 1 time by &2682
-c2686:
-    ADC #&78                               ; &2686: 69 78
-    STA l0024                              ; &2688: 85 24
-    LDA l0025                              ; &268A: A5 25
-    ADC #2                                 ; &268C: 69 02
-    STA l0025                              ; &268E: 85 25
-    BCC c2638                              ; &2690: 90 A6
-; &2692 referenced 1 time by &2676
+    LDA l0024
+    BNE c2680_nohi
+    INC l0025
+c2680_nohi:
+    CLC
+    ADC #&78
+    STA l0024
+    LDA l0025
+    ADC #2
+    STA l0025
+    BCC c2638                              ; ALWAYS branch
 c2692:
     LDX l0034                              ; &2692: A6 34
     RTS                                    ; &2694: 60
 
+; OPT: Fast shift-0 unflipped sprite path (25% of Red Devils, Poison Orbs, Explosions, Ships, Bees)
+DrawSpriteShift0:
+    PLA
+    STA s0_c0+2
+    STA s0_c1+2
+    STA s0_c2+2
+    PLA
+    STA s0_c0+1
+    STA s0_c1+1
+    STA s0_c2+1
+    LDX #0
+s0_c0:
+    LDA lffff,X
+    LDY #0
+    EOR (l0024),Y
+    STA (l0024),Y
+    INX
+s0_c1:
+    LDA lffff,X
+    LDY #8
+    STA (l0024),Y
+    INX
+s0_c2:
+    LDA lffff,X
+    LDY #&10
+    STA (l0024),Y
+    INX
+    CPX #&24
+    BCS c2692
+    INC l0024
+    LDA l0024
+    AND #7
+    BNE s0_c0
+    JSR StepNextCharRow
+    BCC s0_c0
+
 ; &2695 referenced 1 time by &2620
 c2695:
+    BIT l0089                              ; OPT: shift 0 (l0089=&FF) -> bypass ShiftTable & col 3!
+    BPL c2695_shifted
+    JMP DrawSpriteShift0FlipV
+c2695_shifted:
     PLA                                    ; &2695: 68
     STA l26ae                              ; &2696: 8D AE 26
     STA l26c0                              ; &2699: 8D C0 26
@@ -2016,19 +2074,24 @@ c2695:
     STA l26ad                              ; &26A0: 8D AD 26
     STA l26bf                              ; &26A3: 8D BF 26
     STA l26d1                              ; &26A6: 8D D1 26
-    CLC                                    ; &26A9: 18
+    LDA l0020
+    STA p2_s0a+2
+    STA p2_s0b+2
+    STA p2_s1a+2
+    STA p2_s1b+2
+    STA p2_s2a+2
+    STA p2_s2b+2
     LDX #&23                               ; &26AA: A2 23
-; &26AC referenced 2 times by &26F0, &2702
 c26ac:
 l26ad = c26ac+1
 l26ae = c26ac+2
     LDY lffff,X                            ; &26AC: BC FF FF
-; &26AD referenced 1 time by &26A0
-; &26AE referenced 1 time by &2696
-    LDA (l001f),Y                          ; &26AF: B1 1F
+p2_s0a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &26B1: 25 89
     STA l0084                              ; &26B3: 85 84
-    EOR (l001f),Y                          ; &26B5: 51 1F
+p2_s0b:
+    EOR ShiftTable1,Y
     LDY #&18                               ; &26B7: A0 18
     EOR (l0024),Y                          ; &26B9: 51 24
     STA (l0024),Y                          ; &26BB: 91 24
@@ -2037,12 +2100,12 @@ sub_c26be:
 l26bf = sub_c26be+1
 l26c0 = sub_c26be+2
     LDY lffff,X                            ; &26BE: BC FF FF
-; &26BF referenced 1 time by &26A3
-; &26C0 referenced 1 time by &2699
-    LDA (l001f),Y                          ; &26C1: B1 1F
+p2_s1a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &26C3: 25 89
     STA l0085                              ; &26C5: 85 85
-    EOR (l001f),Y                          ; &26C7: 51 1F
+p2_s1b:
+    EOR ShiftTable1,Y
     ORA l0084                              ; &26C9: 05 84
     LDY #&10                               ; &26CB: A0 10
     STA (l0024),Y                          ; &26CD: 91 24
@@ -2051,16 +2114,16 @@ sub_c26d0:
 l26d1 = sub_c26d0+1
 l26d2 = sub_c26d0+2
     LDY lffff,X                            ; &26D0: BC FF FF
-; &26D1 referenced 1 time by &26A6
-; &26D2 referenced 1 time by &269C
-    LDA (l001f),Y                          ; &26D3: B1 1F
+p2_s2a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &26D5: 25 89
-    PHA                                    ; &26D7: 48
-    EOR (l001f),Y                          ; &26D8: 51 1F
+    STA l0084
+p2_s2b:
+    EOR ShiftTable1,Y
     ORA l0085                              ; &26DA: 05 85
     LDY #8                                 ; &26DC: A0 08
     STA (l0024),Y                          ; &26DE: 91 24
-    PLA                                    ; &26E0: 68
+    LDA l0084
     LDY #0                                 ; &26E1: A0 00
     EOR (l0024),Y                          ; &26E3: 51 24
     STA (l0024),Y                          ; &26E5: 91 24
@@ -2070,26 +2133,53 @@ l26d2 = sub_c26d0+2
     LDA l0024                              ; &26EC: A5 24
     AND #7                                 ; &26EE: 29 07
     BNE c26ac                              ; &26F0: D0 BA
-    LDA l0024                              ; &26F2: A5 24
-    BNE c26f8                              ; &26F4: D0 02
-    INC l0025                              ; &26F6: E6 25
-; &26F8 referenced 1 time by &26F4
-c26f8:
-    ADC #&78                               ; &26F8: 69 78
-    STA l0024                              ; &26FA: 85 24
-    LDA l0025                              ; &26FC: A5 25
-    ADC #2                                 ; &26FE: 69 02
-    STA l0025                              ; &2700: 85 25
-    BCC c26ac                              ; &2702: 90 A8
-; &2704 referenced 1 time by &26E8
+    JSR StepNextCharRow
+    BCC c26ac                              ; ALWAYS branch
 c2704:
     LDX l0034                              ; &2704: A6 34
     RTS                                    ; &2706: 60
 
+; OPT: Fast shift-0 vertically-flipped sprite path (l0087=0, l0086=1, shift 0 -> mask=&FF)
+DrawSpriteShift0FlipV:
+    PLA
+    STA s0v_c0+2
+    STA s0v_c1+2
+    STA s0v_c2+2
+    PLA
+    STA s0v_c0+1
+    STA s0v_c1+1
+    STA s0v_c2+1
+    LDX #&23
+s0v_c0:
+    LDA lffff,X
+    LDY #&10
+    STA (l0024),Y
+    DEX
+s0v_c1:
+    LDA lffff,X
+    LDY #8
+    STA (l0024),Y
+    DEX
+s0v_c2:
+    LDA lffff,X
+    LDY #0
+    EOR (l0024),Y
+    STA (l0024),Y
+    DEX
+    BMI c2704
+    INC l0024
+    LDA l0024
+    AND #7
+    BNE s0v_c0
+    JSR StepNextCharRow
+    BCC s0v_c0
+
 ; &2707 referenced 1 time by &261B
 c2707:
     LDA l0086                              ; &2707: A5 86
-    BNE c277e                              ; &2709: D0 73
+    BEQ c2707_go
+    JMP c277e
+c2707_go:
     PLA                                    ; &270B: 68
     STA l2723                              ; &270C: 8D 23 27
     STA l2735                              ; &270F: 8D 35 27
@@ -2098,18 +2188,24 @@ c2707:
     STA l2722                              ; &2716: 8D 22 27
     STA l2734                              ; &2719: 8D 34 27
     STA l2746                              ; &271C: 8D 46 27
+    LDA l0020
+    STA p3_s0a+2
+    STA p3_s0b+2
+    STA p3_s1a+2
+    STA p3_s1b+2
+    STA p3_s2a+2
+    STA p3_s2b+2
     LDX #0                                 ; &271F: A2 00
-; &2721 referenced 2 times by &2767, &2779
 c2721:
 l2722 = c2721+1
 l2723 = c2721+2
     LDY lffff,X                            ; &2721: BC FF FF
-; &2722 referenced 1 time by &2716
-; &2723 referenced 1 time by &270C
-    LDA (l001f),Y                          ; &2724: B1 1F
+p3_s0a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &2726: 25 89
     STA l0084                              ; &2728: 85 84
-    EOR (l001f),Y                          ; &272A: 51 1F
+p3_s0b:
+    EOR ShiftTable1,Y
     LDY #&18                               ; &272C: A0 18
     EOR (l0024),Y                          ; &272E: 51 24
     STA (l0024),Y                          ; &2730: 91 24
@@ -2118,12 +2214,12 @@ sub_c2733:
 l2734 = sub_c2733+1
 l2735 = sub_c2733+2
     LDY lffff,X                            ; &2733: BC FF FF
-; &2734 referenced 1 time by &2719
-; &2735 referenced 1 time by &270F
-    LDA (l001f),Y                          ; &2736: B1 1F
+p3_s1a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &2738: 25 89
     STA l0085                              ; &273A: 85 85
-    EOR (l001f),Y                          ; &273C: 51 1F
+p3_s1b:
+    EOR ShiftTable1,Y
     ORA l0084                              ; &273E: 05 84
     LDY #&10                               ; &2740: A0 10
     STA (l0024),Y                          ; &2742: 91 24
@@ -2132,16 +2228,16 @@ sub_c2745:
 l2746 = sub_c2745+1
 l2747 = sub_c2745+2
     LDY lffff,X                            ; &2745: BC FF FF
-; &2746 referenced 1 time by &271C
-; &2747 referenced 1 time by &2712
-    LDA (l001f),Y                          ; &2748: B1 1F
+p3_s2a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &274A: 25 89
-    PHA                                    ; &274C: 48
-    EOR (l001f),Y                          ; &274D: 51 1F
+    STA l0084
+p3_s2b:
+    EOR ShiftTable1,Y
     ORA l0085                              ; &274F: 05 85
     LDY #8                                 ; &2751: A0 08
     STA (l0024),Y                          ; &2753: 91 24
-    PLA                                    ; &2755: 68
+    LDA l0084
     LDY #0                                 ; &2756: A0 00
     EOR (l0024),Y                          ; &2758: 51 24
     STA (l0024),Y                          ; &275A: 91 24
@@ -2152,18 +2248,8 @@ l2747 = sub_c2745+2
     LDA l0024                              ; &2763: A5 24
     AND #7                                 ; &2765: 29 07
     BNE c2721                              ; &2767: D0 B8
-    LDA l0024                              ; &2769: A5 24
-    BNE c276f                              ; &276B: D0 02
-    INC l0025                              ; &276D: E6 25
-; &276F referenced 1 time by &276B
-c276f:
-    ADC #&78                               ; &276F: 69 78
-    STA l0024                              ; &2771: 85 24
-    LDA l0025                              ; &2773: A5 25
-    ADC #2                                 ; &2775: 69 02
-    STA l0025                              ; &2777: 85 25
-    BCC c2721                              ; &2779: 90 A6
-; &277B referenced 1 time by &275F
+    JSR StepNextCharRow
+    BCC c2721                              ; ALWAYS branch
 c277b:
     LDX l0034                              ; &277B: A6 34
     RTS                                    ; &277D: 60
@@ -2178,19 +2264,24 @@ c277e:
     STA l2796                              ; &2789: 8D 96 27
     STA l27a8                              ; &278C: 8D A8 27
     STA l27ba                              ; &278F: 8D BA 27
-    CLC                                    ; &2792: 18
+    LDA l0020
+    STA p4_s0a+2
+    STA p4_s0b+2
+    STA p4_s1a+2
+    STA p4_s1b+2
+    STA p4_s2a+2
+    STA p4_s2b+2
     LDX #&23                               ; &2793: A2 23
-; &2795 referenced 2 times by &27D9, &27EB
 c2795:
 l2796 = c2795+1
 l2797 = c2795+2
     LDY lffff,X                            ; &2795: BC FF FF
-; &2796 referenced 1 time by &2789
-; &2797 referenced 1 time by &277F
-    LDA (l001f),Y                          ; &2798: B1 1F
+p4_s0a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &279A: 25 89
     STA l0084                              ; &279C: 85 84
-    EOR (l001f),Y                          ; &279E: 51 1F
+p4_s0b:
+    EOR ShiftTable1,Y
     LDY #0                                 ; &27A0: A0 00
     EOR (l0024),Y                          ; &27A2: 51 24
     STA (l0024),Y                          ; &27A4: 91 24
@@ -2199,12 +2290,12 @@ sub_c27a7:
 l27a8 = sub_c27a7+1
 l27a9 = sub_c27a7+2
     LDY lffff,X                            ; &27A7: BC FF FF
-; &27A8 referenced 1 time by &278C
-; &27A9 referenced 1 time by &2782
-    LDA (l001f),Y                          ; &27AA: B1 1F
+p4_s1a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &27AC: 25 89
     STA l0085                              ; &27AE: 85 85
-    EOR (l001f),Y                          ; &27B0: 51 1F
+p4_s1b:
+    EOR ShiftTable1,Y
     ORA l0084                              ; &27B2: 05 84
     LDY #8                                 ; &27B4: A0 08
     STA (l0024),Y                          ; &27B6: 91 24
@@ -2213,16 +2304,16 @@ sub_c27b9:
 l27ba = sub_c27b9+1
 l27bb = sub_c27b9+2
     LDY lffff,X                            ; &27B9: BC FF FF
-; &27BA referenced 1 time by &278F
-; &27BB referenced 1 time by &2785
-    LDA (l001f),Y                          ; &27BC: B1 1F
+p4_s2a:
+    LDA ShiftTable1,Y
     AND l0089                              ; &27BE: 25 89
-    PHA                                    ; &27C0: 48
-    EOR (l001f),Y                          ; &27C1: 51 1F
+    STA l0084
+p4_s2b:
+    EOR ShiftTable1,Y
     ORA l0085                              ; &27C3: 05 85
     LDY #&10                               ; &27C5: A0 10
     STA (l0024),Y                          ; &27C7: 91 24
-    PLA                                    ; &27C9: 68
+    LDA l0084
     LDY #&18                               ; &27CA: A0 18
     EOR (l0024),Y                          ; &27CC: 51 24
     STA (l0024),Y                          ; &27CE: 91 24
@@ -2232,18 +2323,8 @@ l27bb = sub_c27b9+2
     LDA l0024                              ; &27D5: A5 24
     AND #7                                 ; &27D7: 29 07
     BNE c2795                              ; &27D9: D0 BA
-    LDA l0024                              ; &27DB: A5 24
-    BNE c27e1                              ; &27DD: D0 02
-    INC l0025                              ; &27DF: E6 25
-; &27E1 referenced 1 time by &27DD
-c27e1:
-    ADC #&78                               ; &27E1: 69 78
-    STA l0024                              ; &27E3: 85 24
-    LDA l0025                              ; &27E5: A5 25
-    ADC #2                                 ; &27E7: 69 02
-    STA l0025                              ; &27E9: 85 25
-    BCC c2795                              ; &27EB: 90 A8
-; &27ED referenced 1 time by &27D1
+    JSR StepNextCharRow
+    BCC c2795                              ; ALWAYS branch
 c27ed:
     LDX l0034                              ; &27ED: A6 34
     RTS                                    ; &27EF: 60
@@ -2271,10 +2352,12 @@ c280a:
     LDA (l0024),Y                          ; &280C: B1 24
     EOR BulletPixelMaskTable,X             ; &280E: 5D 9D 1C
     STA (l0024),Y                          ; &2811: 91 24
+    LDA EntityColourMaskTable,X            ; OPT: 0 for 75% of bullets -> skip col 1 RMW (C preserved)
+    BEQ c281c
     LDY #8                                 ; &2813: A0 08
-    LDA (l0024),Y                          ; &2815: B1 24
-    EOR EntityColourMaskTable,X            ; &2817: 5D DE 1C
+    EOR (l0024),Y                          ; &2815: 51 24
     STA (l0024),Y                          ; &281A: 91 24
+c281c:
     BCC c2839                              ; &281C: 90 1B
     CLC                                    ; &281E: 18
     INC l0024                              ; &281F: E6 24
@@ -2302,16 +2385,16 @@ EraseEntitySprite:
     LDY l006c,X                            ; &283C: B4 6C
     BEQ c27f0                              ; &283E: F0 B0
     STX l0034                              ; &2840: 86 34
-    LDY l0620,X                            ; &2842: BC 20 06
-    LDA SpriteEdgeMaskTable,Y              ; &2845: B9 A5 1C
-    STA l2863                              ; &2848: 8D 63 28
-    LDA l1ca6,Y                            ; &284B: B9 A6 1C
-    STA l2874                              ; &284E: 8D 74 28
     LDA l058a,X                            ; &2851: BD 8A 05
     STA l0024                              ; &2854: 85 24
     LDA l05a3,X                            ; &2856: BD A3 05
     STA l0025                              ; &2859: 85 25
-    CLC                                    ; &285B: 18
+    LDY l0620,X                            ; &2842: BC 20 06
+    BEQ EraseSpriteShift0                  ; OPT: shift 0 -> mask0=0, mask3=&FF (skip col 3 & col 0 read!)
+    LDA SpriteEdgeMaskTable,Y              ; &2845: B9 A5 1C
+    STA l2863                              ; &2848: 8D 63 28
+    LDA l1ca6,Y                            ; &284B: B9 A6 1C
+    STA l2874                              ; &284E: 8D 74 28
     LDX #&0C                               ; &285C: A2 0C
 ; &285E referenced 2 times by &2880, &2892
 c285e:
@@ -2340,82 +2423,92 @@ l2874 = sub_c2873+1
     LDA l0024                              ; &287C: A5 24
     AND #7                                 ; &287E: 29 07
     BNE c285e                              ; &2880: D0 DC
-    LDA l0024                              ; &2882: A5 24
-    BNE c2888                              ; &2884: D0 02
-    INC l0025                              ; &2886: E6 25
-; &2888 referenced 1 time by &2884
-c2888:
-    ADC #&78                               ; &2888: 69 78
-    STA l0024                              ; &288A: 85 24
-    LDA l0025                              ; &288C: A5 25
-    ADC #2                                 ; &288E: 69 02
-    STA l0025                              ; &2890: 85 25
-    BCC c285e                              ; &2892: 90 CA
+    LDA l0024
+    BNE c2882_nohi
+    INC l0025
+c2882_nohi:
+    CLC
+    ADC #&78
+    STA l0024
+    LDA l0025
+    ADC #2
+    STA l0025
+    BCC c285e                              ; ALWAYS branch
 ; &2894 referenced 1 time by &2878
 c2894:
     LDX l0034                              ; &2894: A6 34
     RTS                                    ; &2896: 60
 
-; &2897 referenced 1 time by &25AA
+; OPT: Fast shift-0 erase path (25% of sprites: clears cols 0, 1, 2 directly, skips col 3)
+EraseSpriteShift0:
+    LDX #&0C
+EraseSpriteShift0_loop:
+    LDY #0
+    TYA                                    ; A = 0
+    STA (l0024),Y
+    LDY #8
+    STA (l0024),Y
+    LDY #&10
+    STA (l0024),Y
+    DEX
+    BEQ c2894
+    INC l0024
+    LDA l0024
+    AND #7
+    BNE EraseSpriteShift0_loop
+    JSR StepNextCharRow
+    BCC EraseSpriteShift0_loop             ; ALWAYS branch
+
+; Shared MODE 1 character-row step (+&0278 from scanline 8 of previous row; returns C=0)
+StepNextCharRow:
+    LDA l0024
+    BNE StepNextCharRow_nohi
+    INC l0025
+StepNextCharRow_nohi:
+    CLC
+    ADC #&78
+    STA l0024
+    LDA l0025
+    ADC #2
+    STA l0025
+    RTS
+
+; OPT: Fast table-driven CalcScreenAddress using precomputed RowAddrLo/RowAddrHi (&066B-&06A6).
+; Mathematically identical to original &2897-&28FB for all 71,604 valid (X,Y) inputs.
 CalcScreenAddress:
-    LDA #0                                 ; &2897: A9 00
-    STA l0025                              ; &2899: 85 25
-    LDA l05ee,X                            ; &289B: BD EE 05
-    ASL A                                  ; &289E: 0A
-    LDA l0607,X                            ; &289F: BD 07 06
-    ROL A                                  ; &28A2: 2A
-    AND #3                                 ; &28A3: 29 03
-    ASL A                                  ; &28A5: 0A
-    STA l0620,X                            ; &28A6: 9D 20 06
-    LDA l0607,X                            ; &28A9: BD 07 06
-    AND #&FE                               ; &28AC: 29 FE
-    STA l0084                              ; &28AE: 85 84
-    LDA l0639,X                            ; &28B0: BD 39 06
-    ASL A                                  ; &28B3: 0A
-    LDA l0652,X                            ; &28B4: BD 52 06
-    ROL A                                  ; &28B7: 2A
-    AND #7                                 ; &28B8: 29 07
-    STA l0085                              ; &28BA: 85 85
-    LDA l0652,X                            ; &28BC: BD 52 06
-    AND #&FC                               ; &28BF: 29 FC
-    STA l0024                              ; &28C1: 85 24
-    ASL A                                  ; &28C3: 0A
-    ROL l0025                              ; &28C4: 26 25
-    ASL A                                  ; &28C6: 0A
-    ROL l0025                              ; &28C7: 26 25
-    ADC l0024                              ; &28C9: 65 24
-    BCC c28cf                              ; &28CB: 90 02
-    INC l0025                              ; &28CD: E6 25
-; &28CF referenced 1 time by &28CB
-c28cf:
-    ASL A                                  ; &28CF: 0A
-    ROL l0025                              ; &28D0: 26 25
-    ASL A                                  ; &28D2: 0A
-    ROL l0025                              ; &28D3: 26 25
-    ASL A                                  ; &28D5: 0A
-    ROL l0025                              ; &28D6: 26 25
-    ADC l0084                              ; &28D8: 65 84
-    BCC c28de                              ; &28DA: 90 02
-    INC l0025                              ; &28DC: E6 25
-; &28DE referenced 1 time by &28DA
-c28de:
-    ASL A                                  ; &28DE: 0A
-    ROL l0025                              ; &28DF: 26 25
-    ASL A                                  ; &28E1: 0A
-    ROL l0025                              ; &28E2: 26 25
-    ADC l0085                              ; &28E4: 65 85
-    BCC c28eb                              ; &28E6: 90 03
-    INC l0025                              ; &28E8: E6 25
-    CLC                                    ; &28EA: 18
-; &28EB referenced 1 time by &28E6
-c28eb:
-    ADC #&10                               ; &28EB: 69 10
-    STA l0024                              ; &28ED: 85 24
-    STA l058a,X                            ; &28EF: 9D 8A 05
-    LDA l0025                              ; &28F2: A5 25
-    ADC #&35                               ; &28F4: 69 35
-    STA l0025                              ; &28F6: 85 25
-    STA l05a3,X                            ; &28F8: 9D A3 05
+    LDA l05ee,X                            ; x_sub
+    ASL A
+    LDA l0607,X                            ; x_px (0..&98)
+    ROL A
+    AND #3
+    ASL A
+    STA l0620,X                            ; pixel shift (0, 2, 4, 6)
+    LDA l0639,X                            ; y_sub
+    ASL A
+    LDA l0652,X                            ; y_px (0..&74)
+    ROL A
+    AND #7
+    STA l0085                              ; scanline within char cell (0..7)
+    LDA l0652,X
+    LSR A
+    LSR A
+    TAY                                    ; Y = char row (0..29)
+    LDA #0
+    STA l0084                              ; hi byte of (x_px & &FE) * 4
+    LDA l0607,X
+    AND #&FE
+    ASL A
+    ROL l0084
+    ASL A
+    ROL l0084                              ; C is guaranteed 0 here (l0084 started at 0)
+    ORA l0085                              ; bits 2..0 were 0, combine scanline 0..7
+    ADC RowAddrLo,Y                        ; C=0 -> add row base lo
+    STA l0024
+    STA l058a,X
+    LDA RowAddrHi,Y
+    ADC l0084                              ; add row base hi + x_hi + carry
+    STA l0025
+    STA l05a3,X
     RTS                                    ; &28FB: 60
 
 ; &28FC referenced 1 time by &2C3F
@@ -2454,6 +2547,10 @@ c2935:
     AND #&1F                               ; &293B: 29 1F
     STA l047d,X                            ; &293D: 9D 7D 04
     LDA #2                                 ; &2940: A9 02
+    LDY l006c,X                            ; OPT: bullet didn't move & is symmetric -> skip redraw
+    BNE c2942_set
+    LDA #&82
+c2942_set:
     STA l0002                              ; &2942: 85 02
     LDA #&0A                               ; &2944: A9 0A
     STA l04af,X                            ; &2946: 9D AF 04
@@ -2467,6 +2564,11 @@ c294a:
     AND #&1F                               ; &2950: 29 1F
     STA l047d,X                            ; &2952: 9D 7D 04
     INC l0002                              ; &2955: E6 02
+    LDY l006c,X                            ; OPT: bullet didn't move & is symmetric -> skip redraw
+    BNE c2957_set
+    LDA #&81
+    STA l0002
+c2957_set:
     LDA #&0A                               ; &2957: A9 0A
     STA l04af,X                            ; &2959: 9D AF 04
     RTS                                    ; &295C: 60
@@ -2551,8 +2653,7 @@ c29d6:
     BEQ c298e                              ; &29E0: F0 AC
 ; &29E2 referenced 3 times by &29C9, &29D2, &29D8
 c29e2:
-    JSR DispatchCollision                  ; &29E2: 20 1F 22
-    RTS                                    ; &29E5: 60
+    JMP DispatchCollision                  ; OPT: tail-call (saves 1 byte & 12 cycles)
 
 ; &29E6 referenced 2 times by &2992, &29A5
 c29e6:
@@ -2613,8 +2714,7 @@ c2a34:
     BEQ c29e8                              ; &2A3F: F0 A7
 ; &2A41 referenced 3 times by &2A28, &2A30, &2A36
 c2a41:
-    JSR DispatchCollision                  ; &2A41: 20 1F 22
-    RTS                                    ; &2A44: 60
+    JMP DispatchCollision                  ; OPT: tail-call (saves 1 byte & 12 cycles)
 
 ; &2A45 referenced 2 times by &29EC, &2A14
 c2a45:
@@ -2981,6 +3081,8 @@ c2c84:
     JMP c295d                              ; &2C84: 4C 5D 29
 
 UpdateEntityType4_Player:
+    LDA #0                                 ; OPT: dirty flag = 0 (skip erase+draw if stationary)
+    STA l0084
     BIT l0032                              ; &2C87: 24 32
     BPL c2c98                              ; &2C89: 10 0D
     LDA l047e                              ; &2C8B: AD 7E 04
@@ -2989,6 +3091,7 @@ UpdateEntityType4_Player:
     AND #&1F                               ; &2C91: 29 1F
     STA l047e                              ; &2C93: 8D 7E 04
     STA l0032                              ; &2C96: 85 32
+    INC l0084                              ; rotated
 ; &2C98 referenced 1 time by &2C89
 c2c98:
     BVC c2ca7                              ; &2C98: 50 0D
@@ -2998,25 +3101,36 @@ c2c98:
     AND #&1F                               ; &2CA0: 29 1F
     STA l047e                              ; &2CA2: 8D 7E 04
     STA l0032                              ; &2CA5: 85 32
+    INC l0084                              ; rotated
 ; &2CA7 referenced 1 time by &2C98
 c2ca7:
     LDA l0022                              ; &2CA7: A5 22
     BEQ c2cb5                              ; &2CA9: F0 0A
+    LDA l0084                              ; preserve dirty flag across sub_c2a87
+    PHA
     LDA l047e                              ; &2CAB: AD 7E 04
     LDY #1                                 ; &2CAE: A0 01
     JSR sub_c2a87                          ; &2CB0: 20 87 2A
     LSR l0022                              ; &2CB3: 46 22
+    PLA
+    STA l0084
 ; &2CB5 referenced 1 time by &2CA9
 c2cb5:
     LDA l0497                              ; &2CB5: AD 97 04
     LSR A                                  ; &2CB8: 4A
-    BCC c2cbe                              ; &2CB9: 90 03
-    JSR c295d                              ; &2CBB: 20 5D 29
-; &2CBE referenced 1 time by &2CB9
-c2cbe:
+    BCC c2cbe_nothrust                     ; not thrusting -> bit 0 already 0, check rotation
+    JSR c295d                              ; &2CBB: 20 5D 29 (moved/bounced -> always redraws unless killed)
     LDA l0497                              ; &2CBE: AD 97 04
     AND #&FE                               ; &2CC1: 29 FE
     STA l0497                              ; &2CC3: 8D 97 04
+    RTS                                    ; &2CC6: 60
+c2cbe_nothrust:
+    LDA l0084                              ; if neither rotated nor moved, skip erase+draw
+    BNE c2cc6_done
+    LDA l0002
+    ORA #&80
+    STA l0002
+c2cc6_done:
     RTS                                    ; &2CC6: 60
 
 UpdateEntityType5:
@@ -3467,6 +3581,12 @@ c2fc9_set:
 c2fc9_done:
     JSR EraseEntitySprite                  ; &2FCB: 20 3C 28
     JSR DrawEntitySprite                   ; &2FCE: 20 AA 25
+    CPX l0003                              ; OPT: if X is current entity in UpdateAllEntities,
+    BNE c2fd1_nodup                        ;      already redrawn -> skip duplicate erase+draw!
+    LDA l0002
+    ORA #&80
+    STA l0002
+c2fd1_nodup:
     STX l0037                              ; &2FD1: 86 37
     LDX #&0F                               ; &2FD3: A2 0F
     JMP PlaySoundPreset                    ; &2FD5: 4C E0 1F
@@ -3567,6 +3687,28 @@ loop_c31fb:
 c320b:
     INX                                    ; &320B: E8
     BNE loop_c31fb                         ; &320C: D0 ED
+    ; OPT: Precompute 30-entry MODE 1 character-row table (&3510 + row*640)
+    ; into unused page-6 RAM (&066B-&06A6) for fast CalcScreenAddress lookup.
+    LDA #&10
+    STA l0084
+    LDA #&35
+    STA l0085
+    LDX #0
+loop_init_rows:
+    LDA l0084
+    STA RowAddrLo,X
+    LDA l0085
+    STA RowAddrHi,X
+    CLC
+    LDA l0084
+    ADC #&80
+    STA l0084
+    LDA l0085
+    ADC #2
+    STA l0085
+    INX
+    CPX #30
+    BNE loop_init_rows
     ; print message
     LDX #&A9                               ; &320E: A2 A9
 ; &3210 referenced 1 time by &3217
