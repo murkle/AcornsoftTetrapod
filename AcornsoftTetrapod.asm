@@ -50,8 +50,8 @@ ORG &0E00
 ;                SpriteBasePtrLo / SpriteBasePtrHi).
 ;   &1AC4-&1D89  Lookup tables, CollisionDispatchTable (45 entries),
 ;                EntityUpdateTable (9 entries), SoundBlock/Presets, VDU strings.
-;   &1D8A-&2FD3  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
-;   &2FD4-&2FFF  44 free bytes padding before MODE 1 screen RAM (enforced by FILL).
+;   &1D8A-&2FD2  6502 game engine, IRQ1V handler, AI, collision & sprite blitter.
+;   &2FD3-&2FFF  45 free bytes padding before MODE 1 screen RAM (enforced by FILL).
 ;   &3000-&32A8  One-shot startup payload (InitPage7Data copied to &0700,
 ;                InitPage6Data copied to &06B0, Mode 7 title VDU,
 ;                CopyInitTablesAndShowTitle, and InitSystemAndTitle).
@@ -205,6 +205,7 @@ l0086           = &0089                     ; FIX: scratch 2           (&0089; w
 l0087           = &008A                     ; FIX: scratch 3           (&008A; was &0087)
 l0088           = &008B                     ; FIX: scratch 4           (&008B; was &0088)
 l0089           = &008C                     ; FIX: scratch 5           (&008C; was &0089)
+LastPlayerAngle = &008D                     ; OPT: last drawn player angle (catches collision bounces)
 irq1v           = &0204
 l0400           = &0400
 l0419           = &0419
@@ -1565,6 +1566,7 @@ InitWave:
     STA l006d                              ; &23D1: 85 6D
     LDA #&18                               ; &23D3: A9 18
     STA l047e                              ; &23D5: 8D 7E 04
+    STA LastPlayerAngle                    ; sync last drawn player angle
     LDA l000d                              ; &23D8: A5 0D
     ASL l0001                              ; &23DA: 06 01
     SED                                    ; &23DC: F8
@@ -3081,8 +3083,6 @@ c2c84:
     JMP c295d                              ; &2C84: 4C 5D 29
 
 UpdateEntityType4_Player:
-    LDA #0                                 ; OPT: dirty flag = 0 (skip erase+draw if stationary)
-    STA l0084
     BIT l0032                              ; &2C87: 24 32
     BPL c2c98                              ; &2C89: 10 0D
     LDA l047e                              ; &2C8B: AD 7E 04
@@ -3091,7 +3091,6 @@ UpdateEntityType4_Player:
     AND #&1F                               ; &2C91: 29 1F
     STA l047e                              ; &2C93: 8D 7E 04
     STA l0032                              ; &2C96: 85 32
-    INC l0084                              ; rotated
 ; &2C98 referenced 1 time by &2C89
 c2c98:
     BVC c2ca7                              ; &2C98: 50 0D
@@ -3101,36 +3100,36 @@ c2c98:
     AND #&1F                               ; &2CA0: 29 1F
     STA l047e                              ; &2CA2: 8D 7E 04
     STA l0032                              ; &2CA5: 85 32
-    INC l0084                              ; rotated
 ; &2CA7 referenced 1 time by &2C98
 c2ca7:
     LDA l0022                              ; &2CA7: A5 22
     BEQ c2cb5                              ; &2CA9: F0 0A
-    LDA l0084                              ; preserve dirty flag across sub_c2a87
-    PHA
     LDA l047e                              ; &2CAB: AD 7E 04
     LDY #1                                 ; &2CAE: A0 01
     JSR sub_c2a87                          ; &2CB0: 20 87 2A
     LSR l0022                              ; &2CB3: 46 22
-    PLA
-    STA l0084
 ; &2CB5 referenced 1 time by &2CA9
 c2cb5:
     LDA l0497                              ; &2CB5: AD 97 04
     LSR A                                  ; &2CB8: 4A
-    BCC c2cbe_nothrust                     ; not thrusting -> bit 0 already 0, check rotation
+    BCC c2cbe_nothrust                     ; not thrusting -> check if angle changed
     JSR c295d                              ; &2CBB: 20 5D 29 (moved/bounced -> always redraws unless killed)
     LDA l0497                              ; &2CBE: AD 97 04
     AND #&FE                               ; &2CC1: 29 FE
     STA l0497                              ; &2CC3: 8D 97 04
+    LDA l047e                              ; sync LastPlayerAngle (catches wall/Pod bounces)
+    STA LastPlayerAngle
     RTS                                    ; &2CC6: 60
 c2cbe_nothrust:
-    LDA l0084                              ; if neither rotated nor moved, skip erase+draw
-    BNE c2cc6_done
-    LDA l0002
+    LDA l047e                              ; compare current angle vs last drawn angle
+    CMP LastPlayerAngle                    ; (catches both player rotation & Pod collision bounces)
+    BNE c2cc6_redraw
+    LDA l0002                              ; unchanged pos & angle -> skip erase+draw
     ORA #&80
     STA l0002
-c2cc6_done:
+    RTS
+c2cc6_redraw:
+    STA LastPlayerAngle
     RTS                                    ; &2CC6: 60
 
 UpdateEntityType5:
