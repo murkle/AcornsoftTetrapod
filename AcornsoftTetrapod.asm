@@ -68,15 +68,36 @@ ORG &0E00
 ; BUG FIXES APPLIED
 ; -----------------
 ; 1. Zero-page entity array overflow (slot &18 / 7th simultaneous bullet):
-;    The game allocates 25 entity slots (0..24 / &00..&18: head sentinel 0,
-;    player 1, 16 arena objects &02..&11, and 7 bullets &12..&18). All page
-;    &0400-&06FF arrays use stride &19 (25 bytes), but the three zero-page
-;    arrays were spaced by &18 (24 bytes): &003C, &0054, &006C, with scratch
-;    register l0084 at &0084. When all 7 bullets (4 player + 3 enemy) existed
-;    simultaneously, slot &18 overwrote l0054[0] (Y-list head) and aliased
-;    l006c[&18] onto scratch l0084, causing sprite/list corruption and crashes.
-;    Fixed by giving each zero-page array its full 25 bytes (&19) and shifting
-;    l0084..l0089 to &0087..&008C (still safely inside user zero page &00-&8F).
+;    Widened l003c/l0054/l006c from 24 (&18) to 25 (&19) bytes and shifted
+;    l0084..l0089 to &0087..&008C (still inside safe user zero page &00-&8F).
+; 2. Swapped BCS targets in downward Y-sorted list search (c29e8 / c2a07):
+;    Fixed &29FF (BCS c2a45) and &2A14 (BCS c29e8), preventing Y-list desync
+;    and missed collisions on downward bullet spawns, and avoiding full-list
+;    tail scans on every movement.
+; 3. Poison Orb bullet-owner check (sub_c2f90):
+;    Added AND #1 before BEQ c2fa3 so enemy bullets spawning on a Poison Orb
+;    (with bit 1 "undrawn" set) do not falsely enrage it or decrement l002c.
+; 4. Uninitialized player fire cooldown (InitWave):
+;    Zeroed l0021 on wave start so startup RAM garbage / end-of-wave cooldown
+;    cannot delay the player's first shot.
+; 5. Missing LDA l0026 after StepPRNG (UpdateEntityType7And8):
+;    Loaded l0026 before EOR user_via_t1c_h (matching UpdateEntityType6) so
+;    Red Devils and Poison Orbs use a full random byte instead of &00/&08.
+; 6. CalcAngleBetweenEntities (0,0) out-of-bounds table read:
+;    Guarded l0084 == 0 before division so (dx=0,dy=0) no longer reads past
+;    the 33-byte AtanLookupTable into CollisionDispatchTable.
+; 7. Score rollover at 100,000 (c257d):
+;    Draws blank glyph (&A0) when remaining score digits reach 0, preventing
+;    stale 9999 digits from lingering on the HUD after wrapping past 99990.
+; 8. Multiple lizards targeting the same enemy (c2fae):
+;    Only updates l044b[target] if this lizard owned it, and hands ownership
+;    to any other active lizard still chasing that target before falling back
+;    to the player (1).
+; 9. Resident RAM headroom below MODE 1 screen RAM (&3000):
+;    Moved one-shot startup routine InitSystemAndTitle (105 bytes) into the
+;    disposable &3000+ startup area alongside CopyInitTablesAndShowTitle,
+;    removed unreachable 5-byte dead stub (&2F66), and added FILL &3000-*,0
+;    as an automatic overflow guard before InitPage7Data.
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
@@ -802,64 +823,7 @@ c1f05:
     STA l002f                              ; &1F05: 85 2F
     RTS                                    ; &1F07: 60
 
-; &1F08 referenced 1 time by &2333
-InitSystemAndTitle:
-    JSR CopyInitTablesAndShowTitle         ; &1F08: 20 F9 31
-    LDX #0                                 ; &1F0B: A2 00
-    STX l0030                              ; &1F0D: 86 30
-    STX l001f                              ; &1F0F: 86 1F
-    LDA l0026                              ; &1F11: A5 26
-    ORA #2                                 ; &1F13: 09 02
-    STA l0026                              ; &1F15: 85 26
-; &1F17 referenced 1 time by &1F1B
-loop_c1f17:
-    JSR NextRandomByte                     ; &1F17: 20 F4 22
-    DEX                                    ; &1F1A: CA
-    BNE loop_c1f17                         ; &1F1B: D0 FA
-    JSR WaitStartPrompt                    ; &1F1D: 20 D1 1E
-    LDA irq1v                              ; &1F20: AD 04 02
-    STA l1ec8                              ; &1F23: 8D C8 1E
-    LDA irq1v+1                            ; &1F26: AD 05 02
-    STA l1ec9                              ; &1F29: 8D C9 1E
-    SEI                                    ; &1F2C: 78
-
-    ; Set IRQ 1 vector to 'HandleIRQ1V'
-    LDA #<HandleIRQ1V                      ; &1F2D: A9 B1
-    STA irq1v                              ; &1F2F: 8D 04 02
-    LDA #>HandleIRQ1V                      ; &1F32: A9 1E
-    STA irq1v+1                            ; &1F34: 8D 05 02
-
-    CLI                                    ; &1F37: 58
-    LDA #&3F                               ; &1F38: A9 3F
-    STA user_via_ier                       ; &1F3A: 8D 6E FE
-    LDA #&C0                               ; &1F3D: A9 C0
-    STA user_via_ier                       ; &1F3F: 8D 6E FE
-    LDA #&40                               ; &1F42: A9 40
-    STA user_via_acr                       ; &1F44: 8D 6B FE
-    LDA #0                                 ; &1F47: A9 00
-    STA user_via_t1l_l                     ; &1F49: 8D 66 FE
-    LDA #&58                               ; &1F4C: A9 58
-    STA user_via_t1c_h                     ; &1F4E: 8D 65 FE
-    LDX #&7F                               ; &1F51: A2 7F
-; &1F53 referenced 1 time by &1F5E
-loop_c1f53:
-    TXA                                    ; &1F53: 8A
-    AND #&0F                               ; &1F54: 29 0F
-    TAY                                    ; &1F56: A8
-    LDA DefaultHiScoreName,Y               ; &1F57: B9 2E 1C
-    STA l04d8,X                            ; &1F5A: 9D D8 04
-    DEX                                    ; &1F5D: CA
-    BPL loop_c1f53                         ; &1F5E: 10 F3
-    LDA #0                                 ; &1F60: A9 00
-    LDX #7                                 ; &1F62: A2 07
-; &1F64 referenced 1 time by &1F6E
-loop_c1f64:
-    STA l04c8,X                            ; &1F64: 9D C8 04
-    STA l04d0,X                            ; &1F67: 9D D0 04
-    INC l04d0,X                            ; &1F6A: FE D0 04
-    DEX                                    ; &1F6D: CA
-    BPL loop_c1f64                         ; &1F6E: 10 F4
-    RTS                                    ; &1F70: 60
+; (InitSystemAndTitle relocated into disposable &3000+ startup area after CopyInitTablesAndShowTitle)
 
 ; &1F71 referenced 4 times by &20B7, &2F42, &2F60, &2FA3
 CalcAngleBetweenEntities:
@@ -901,6 +865,10 @@ c1fa7:
     LSR l0084                              ; &1FAC: 46 84
 ; &1FAE referenced 1 time by &1FA9
 c1fae:
+    LDY l0084                              ; FIX: guard (dx=0,dy=0) against 0/0 reading past AtanLookupTable
+    BNE c1fae_nz
+    INC l0084
+c1fae_nz:
     LDY #6                                 ; &1FAE: A0 06
 ; &1FB0 referenced 1 time by &1FBA
 loop_c1fb0:
@@ -1575,6 +1543,7 @@ InitWave:
     STA l0004                              ; &23B1: 85 04
     STA l05bd                              ; &23B3: 8D BD 05
     STA l0497                              ; &23B6: 8D 97 04
+    STA l0021                              ; FIX: zero player fire cooldown on wave start
     STA l0022                              ; &23B9: 85 22
     STA l0032                              ; &23BB: 85 32
     LDA #&FF                               ; &23BD: A9 FF
@@ -1856,9 +1825,8 @@ c258d:
     LDA l0006                              ; &258D: A5 06
     ORA l0007                              ; &258F: 05 07
     BNE c2598                              ; &2591: D0 05
-    LDA #0                                 ; &2593: A9 00
-    STA l0004                              ; &2595: 85 04
-    RTS                                    ; &2597: 60
+    LDA #&A0                               ; FIX: blank glyph (&07A0) clears stale digits on 100,000 rollover
+    BNE c25a4                              ; ALWAYS branch
 
 ; &2598 referenced 1 time by &2591
 c2598:
@@ -1871,9 +1839,9 @@ loop_c259c:
     ROR A                                  ; &25A0: 6A
     DEX                                    ; &25A1: CA
     BNE loop_c259c                         ; &25A2: D0 F8
+c25a4:
     LDY l0004                              ; &25A4: A4 04
-    JSR sub_c2262                          ; &25A6: 20 62 22
-    RTS                                    ; &25A9: 60
+    JMP sub_c2262                          ; &25A6: tail-call (saves 1 byte & 12 cycles)
 
 ; &25AA referenced 4 times by &24E1, &2577, &2B0F, &2FCE
 DrawEntitySprite:
@@ -2603,7 +2571,7 @@ c29e8:
     BCC c2a07                              ; &29F9: 90 0C
     BEQ c2a1b                              ; &29FB: F0 1E
     CMP #6                                 ; &29FD: C9 06
-    BCS c29e8                              ; &29FF: B0 E7
+    BCS c2a45                              ; FIX: &29FF was BCS c29e8 (stop once Y[other] >= newY + 6)
     LDA l006c,X                            ; &2A01: B5 6C
     BNE c2a1b                              ; &2A03: D0 16
     BEQ c29e8                              ; &2A05: F0 E1  - ALWAYS branch
@@ -2617,7 +2585,7 @@ c2a07:
     EOR #&FF                               ; &2A0E: 49 FF
     BEQ c2a1b                              ; &2A10: F0 09
     CMP #6                                 ; &2A12: C9 06
-    BCS c2a45                              ; &2A14: B0 2F
+    BCS c29e8                              ; FIX: &2A14 was BCS c2a45 (keep walking down when still >6 above newY)
     LDA l006c,Y                            ; &2A16: B9 6C 00
     BEQ c29e8                              ; &2A19: F0 CD
 ; &2A1B referenced 3 times by &29FB, &2A03, &2A10
@@ -3299,6 +3267,7 @@ c2e83:
     AND #&1F                               ; &2E83: 29 1F
     STA l047d,X                            ; &2E85: 9D 7D 04
     JSR StepPRNG                           ; &2E88: 20 01 23
+    LDA l0026                              ; FIX: load PRNG byte before EOR (was missing; A was &00/&08)
     EOR user_via_t1c_h                     ; &2E8B: 4D 65 FE
     BNE c2e98                              ; &2E8E: D0 08
     LDA l0496,X                            ; &2E90: BD 96 04
@@ -3420,7 +3389,7 @@ sub_c2f60:
     JSR CalcAngleBetweenEntities           ; &2F60: 20 71 1F
     JMP c2b8a                              ; &2F63: 4C 8A 2B
 
-    EQUB &A6, &39, &4C, &AE, &2F           ; &2F66: A6 39 4C...
+; (Removed unreachable 5-byte dead stub originally at &2F66: LDX l0039 : JMP c2fae)
 
 sub_c2f6b:
     JMP c2b20                              ; &2F6B: 4C 20 2B
@@ -3444,6 +3413,7 @@ sub_c2f85:
 
 sub_c2f90:
     LDA l0496,Y                            ; &2F90: B9 96 04
+    AND #1                                 ; FIX: test bit 0 (player bullet), ignoring bit 1 (undrawn)
     BEQ c2fa3                              ; &2F93: F0 0E
     LDA l0496,X                            ; &2F95: BD 96 04
     ORA #2                                 ; &2F98: 09 02
@@ -3469,9 +3439,32 @@ c2fae:
     STA l0496,X                            ; &2FBB: 9D 96 04
     LDA #0                                 ; &2FBE: A9 00
     STA l05bc,X                            ; &2FC0: 9D BC 05
+    ; FIX: Only update target's chaser if this lizard owned l044b[target];
+    ; if another active lizard still chases the same target, hand it over.
     LDY l044b,X                            ; &2FC3: BC 4B 04
-    LDA #1                                 ; &2FC6: A9 01
-    STA l044b,Y                            ; &2FC8: 99 4B 04
+    TXA
+    CMP l044b,Y
+    BNE c2fc9_done
+    STX l0037
+    LDX #0
+c2fc9_scan:
+    LDA l0400,X
+    TAX
+    BEQ c2fc9_none
+    LDA l006c,X
+    CMP #2
+    BNE c2fc9_scan
+    TYA
+    CMP l044b,X
+    BNE c2fc9_scan
+    TXA
+    BNE c2fc9_set
+c2fc9_none:
+    LDA #1
+c2fc9_set:
+    STA l044b,Y
+    LDX l0037
+c2fc9_done:
     JSR EraseEntitySprite                  ; &2FCB: 20 3C 28
     JSR DrawEntitySprite                   ; &2FCE: 20 AA 25
     STX l0037                              ; &2FD1: 86 37
@@ -3502,7 +3495,14 @@ c2fef:
     STA l047d,X                            ; &2FF6: 9D 7D 04
     RTS                                    ; &2FF9: 60
 
-    EQUS "CS ybi"                          ; &2FFA: 43 53 20...
+; -----------------------------------------------------------------------------
+; MODE 1 screen RAM boundary guard (&3000)
+; Resident code/data above MUST fit strictly below &3000; FILL errors if > &3000.
+; Everything from InitPage7Data onwards is one-shot startup data/code run in
+; MODE 7 before gameplay switches to MODE 1 (&3000-&7FFF).
+; -----------------------------------------------------------------------------
+    FILL &3000 - *, 0
+
 ; &3000 referenced 1 time by &31FB
 InitPage7Data:
     EQUB &33, &66, &66, &77, &77, &66, &33,   0, &CC, &66, &EE, &EE, &66, &66, &CC,   0  ; &3000: 33 66 66...
@@ -3552,7 +3552,7 @@ TitleVduData:
     EQUS "DOPARTET   TFOSNROCA"            ; &31D9: 44 4F 50...
     EQUB 1, &0B, &1F, &93, &9D, &8D, &91, 1, 0, &1F, 7, &16  ; &31ED: 01 0B 1F...
 
-; &31F9 referenced 1 time by &1F08
+; &31F9 referenced 1 time by InitSystemAndTitle
 CopyInitTablesAndShowTitle:
     LDX #0                                 ; &31F9: A2 00
 ; &31FB referenced 1 time by &320C
@@ -3576,3 +3576,59 @@ loop_c3210:
     DEX                                    ; &3216: CA
     BNE loop_c3210                         ; &3217: D0 F7
     RTS                                    ; &3219: 60
+
+; One-shot startup routine relocated here (originally &1F08-&1F70) to free
+; 105 bytes of resident RAM below MODE 1 screen memory (&3000).
+InitSystemAndTitle:
+    JSR CopyInitTablesAndShowTitle         ; &1F08: 20 F9 31
+    LDX #0                                 ; &1F0B: A2 00
+    STX l0030                              ; &1F0D: 86 30
+    STX l001f                              ; &1F0F: 86 1F
+    LDA l0026                              ; &1F11: A5 26
+    ORA #2                                 ; &1F13: 09 02
+    STA l0026                              ; &1F15: 85 26
+loop_c1f17:
+    JSR NextRandomByte                     ; &1F17: 20 F4 22
+    DEX                                    ; &1F1A: CA
+    BNE loop_c1f17                         ; &1F1B: D0 FA
+    JSR WaitStartPrompt                    ; &1F1D: 20 D1 1E
+    LDA irq1v                              ; &1F20: AD 04 02
+    STA l1ec8                              ; &1F23: 8D C8 1E
+    LDA irq1v+1                            ; &1F26: AD 05 02
+    STA l1ec9                              ; &1F29: 8D C9 1E
+    SEI                                    ; &1F2C: 78
+    ; Set IRQ 1 vector to 'HandleIRQ1V'
+    LDA #<HandleIRQ1V                      ; &1F2D: A9 B1
+    STA irq1v                              ; &1F2F: 8D 04 02
+    LDA #>HandleIRQ1V                      ; &1F32: A9 1E
+    STA irq1v+1                            ; &1F34: 8D 05 02
+    CLI                                    ; &1F37: 58
+    LDA #&3F                               ; &1F38: A9 3F
+    STA user_via_ier                       ; &1F3A: 8D 6E FE
+    LDA #&C0                               ; &1F3D: A9 C0
+    STA user_via_ier                       ; &1F3F: 8D 6E FE
+    LDA #&40                               ; &1F42: A9 40
+    STA user_via_acr                       ; &1F44: 8D 6B FE
+    LDA #0                                 ; &1F47: A9 00
+    STA user_via_t1l_l                     ; &1F49: 8D 66 FE
+    LDA #&58                               ; &1F4C: A9 58
+    STA user_via_t1c_h                     ; &1F4E: 8D 65 FE
+    LDX #&7F                               ; &1F51: A2 7F
+loop_c1f53:
+    TXA                                    ; &1F53: 8A
+    AND #&0F                               ; &1F54: 29 0F
+    TAY                                    ; &1F56: A8
+    LDA DefaultHiScoreName,Y               ; &1F57: B9 2E 1C
+    STA l04d8,X                            ; &1F5A: 9D D8 04
+    DEX                                    ; &1F5D: CA
+    BPL loop_c1f53                         ; &1F5E: 10 F3
+    LDA #0                                 ; &1F60: A9 00
+    LDX #7                                 ; &1F62: A2 07
+loop_c1f64:
+    STA l04c8,X                            ; &1F64: 9D C8 04
+    STA l04d0,X                            ; &1F67: 9D D0 04
+    INC l04d0,X                            ; &1F6A: FE D0 04
+    DEX                                    ; &1F6D: CA
+    BPL loop_c1f64                         ; &1F6E: 10 F4
+    RTS                                    ; &1F70: 60
+
