@@ -64,6 +64,19 @@ ORG &0E00
 ; Internal code and data tables (collision handlers, entity update handlers,
 ; sprite banks, and VDU messages) use symbolic labels rather than hardcoded
 ; addresses, so normal bug-fix insertions/deletions safely shift later code.
+;
+; BUG FIXES APPLIED
+; -----------------
+; 1. Zero-page entity array overflow (slot &18 / 7th simultaneous bullet):
+;    The game allocates 25 entity slots (0..24 / &00..&18: head sentinel 0,
+;    player 1, 16 arena objects &02..&11, and 7 bullets &12..&18). All page
+;    &0400-&06FF arrays use stride &19 (25 bytes), but the three zero-page
+;    arrays were spaced by &18 (24 bytes): &003C, &0054, &006C, with scratch
+;    register l0084 at &0084. When all 7 bullets (4 player + 3 enemy) existed
+;    simultaneously, slot &18 overwrote l0054[0] (Y-list head) and aliased
+;    l006c[&18] onto scratch l0084, causing sprite/list corruption and crashes.
+;    Fixed by giving each zero-page array its full 25 bytes (&19) and shifting
+;    l0084..l0089 to &0087..&008C (still safely inside user zero page &00-&8F).
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
@@ -137,19 +150,19 @@ l0037           = &0037
 l0038           = &0038
 l0039           = &0039
 l003a           = &003A
-l003b           = &003B
-l003c           = &003C
-l0054           = &0054
-l0055           = &0055
-l0056           = &0056
-l006c           = &006C
-l006d           = &006D
-l0084           = &0084
-l0085           = &0085
-l0086           = &0086
-l0087           = &0087
-l0088           = &0088
-l0089           = &0089
+l003b           = &003B                     ; saved Y in PlaySoundPreset, and l003c - 1
+l003c           = &003C                     ; Y-list prev[0..24]  (&003C-&0054, 25 bytes)
+l0054           = &0055                     ; FIX: Y-list next[0..24] (&0055-&006D, 25 bytes; was &0054)
+l0055           = l0054 + 1                 ; FIX: next[1] / next[X+1] (&0056; was &0055)
+l0056           = l0054 + 2                 ; FIX: next[2]             (&0057; was &0056)
+l006c           = &006E                     ; FIX: entity type[0..24] (&006E-&0086, 25 bytes; was &006C)
+l006d           = l006c + 1                 ; FIX: type[1] (player)    (&006F; was &006D)
+l0084           = &0087                     ; FIX: scratch 0 / ptr lo  (&0087; was &0084)
+l0085           = &0088                     ; FIX: scratch 1 / ptr hi  (&0088; was &0085)
+l0086           = &0089                     ; FIX: scratch 2           (&0089; was &0086)
+l0087           = &008A                     ; FIX: scratch 3           (&008A; was &0087)
+l0088           = &008B                     ; FIX: scratch 4           (&008B; was &0088)
+l0089           = &008C                     ; FIX: scratch 5           (&008C; was &0089)
 irq1v           = &0204
 l0400           = &0400
 l0419           = &0419
